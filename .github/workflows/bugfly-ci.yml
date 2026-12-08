@@ -1,0 +1,81 @@
+name: BugFly - Integracion continua
+
+on:
+  push:
+    branches:
+      - main
+      - entrega3/github-actions
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bugfly-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verificar-bugfly:
+    name: Frontend, Docker y prueba funcional
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: OneDrive/Documentos/bugfly/docker-compose.yml
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Preparar Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Compilar frontend Next.js
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Comprobar Docker y Compose
+        run: |
+          docker version
+          docker compose version
+          docker compose -f "$COMPOSE_FILE" config --quiet
+
+      - name: Construir imagen FastAPI
+        run: docker compose -f "$COMPOSE_FILE" build web
+
+      - name: Iniciar PostgreSQL y FastAPI
+        run: docker compose -f "$COMPOSE_FILE" up -d db web
+
+      - name: Esperar disponibilidad de la API y base de datos
+        shell: bash
+        run: |
+          for intento in $(seq 1 30); do
+            if docker compose -f "$COMPOSE_FILE" exec -T web python -c 'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=3); assert r.status == 200'; then
+              echo "FastAPI y PostgreSQL disponibles"
+              exit 0
+            fi
+            echo "Esperando API (${intento}/30)..."
+            sleep 3
+          done
+          docker compose -f "$COMPOSE_FILE" logs --no-color --tail 100 db web
+          exit 1
+
+      - name: Operacion real - crear y consultar incidente
+        run: |
+          docker compose -f "$COMPOSE_FILE" cp ci/verificar_incidente.py web:/tmp/verificar_incidente.py
+          docker compose -f "$COMPOSE_FILE" exec -T web python /tmp/verificar_incidente.py
+
+      - name: Detener y limpiar contenedores
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" down --remove-orphans --volumes
